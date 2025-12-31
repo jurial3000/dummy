@@ -85,8 +85,20 @@ def run_one_game(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Local Ghost in the Cell match runner")
-    ap.add_argument("--bot1", type=Path, required=True, help="Path to bot1 python script")
-    ap.add_argument("--bot2", type=Path, required=True, help="Path to bot2 python script")
+    ap.add_argument("--bot1", type=Path, default=None, help="Path to bot1 python script")
+    ap.add_argument("--bot2", type=Path, default=None, help="Path to bot2 python script")
+    ap.add_argument(
+        "--bot1-name",
+        type=str,
+        default=None,
+        help="Bot1 preset name (param_bot, bot, bot2, best_so_far)",
+    )
+    ap.add_argument(
+        "--bot2-name",
+        type=str,
+        default=None,
+        help="Bot2 preset name (param_bot, bot, bot2, best_so_far)",
+    )
     ap.add_argument("--bot1-arg", action="append", default=[], help="Extra arg passed to bot1 (repeatable)")
     ap.add_argument("--bot2-arg", action="append", default=[], help="Extra arg passed to bot2 (repeatable)")
     ap.add_argument("--games", type=int, default=10)
@@ -94,34 +106,83 @@ def main() -> None:
     ap.add_argument("--factory-count", type=int, default=None)
     ap.add_argument("--initial-units", type=int, default=None)
     ap.add_argument("--turn-timeout-ms", type=int, default=60)
+    ap.add_argument(
+        "--swap-sides",
+        action="store_true",
+        help="Also play each seed with bot positions swapped (reduces first-player/bomb-order bias)",
+    )
     ap.add_argument("--verbose", action="store_true")
 
     args = ap.parse_args()
 
-    bot1 = args.bot1.resolve()
-    bot2 = args.bot2.resolve()
+    here = Path(__file__).resolve().parent
+
+    presets: dict[str, Path] = {
+        "param_bot": here / "param_bot.py",
+        "bot": here / "bot.py",
+        "bot2": here / "bot2.py",
+        "best_so_far": here / "best_so_far.py",
+    }
+
+    def resolve_bot(bot_path: Optional[Path], bot_name: Optional[str]) -> Path:
+        if bot_path is not None and bot_name is not None:
+            raise SystemExit("Specify only one of --botX or --botX-name")
+        if bot_name is not None:
+            key = bot_name.strip().lower()
+            if key not in presets:
+                allowed = ", ".join(sorted(presets.keys()))
+                raise SystemExit(f"Unknown bot preset '{bot_name}'. Allowed: {allowed}")
+            return presets[key]
+        if bot_path is None:
+            raise SystemExit("Missing bot: provide --botX or --botX-name")
+        return bot_path.resolve()
+
+    bot1 = resolve_bot(args.bot1, args.bot1_name)
+    bot2 = resolve_bot(args.bot2, args.bot2_name)
 
     w = d = l = 0
     for i in range(args.games):
+        seed = args.seed + i
+
+        def apply_res(res: int) -> None:
+            nonlocal w, d, l
+            if res > 0:
+                w += 1
+            elif res < 0:
+                l += 1
+            else:
+                d += 1
+
         res = run_one_game(
             bot1=bot1,
             bot2=bot2,
             bot1_args=args.bot1_arg,
             bot2_args=args.bot2_arg,
-            seed=args.seed + i,
+            seed=seed,
             factory_count=args.factory_count,
             initial_units=args.initial_units,
             turn_timeout_ms=args.turn_timeout_ms,
             verbose=args.verbose,
         )
-        if res > 0:
-            w += 1
-        elif res < 0:
-            l += 1
-        else:
-            d += 1
+        apply_res(res)
 
-    print(f"bot1 vs bot2: W={w} D={d} L={l} (games={args.games})")
+        if args.swap_sides:
+            # Play the same seed with bots swapped and invert result back to bot1 perspective.
+            res_swapped = run_one_game(
+                bot1=bot2,
+                bot2=bot1,
+                bot1_args=args.bot2_arg,
+                bot2_args=args.bot1_arg,
+                seed=seed,
+                factory_count=args.factory_count,
+                initial_units=args.initial_units,
+                turn_timeout_ms=args.turn_timeout_ms,
+                verbose=args.verbose,
+            )
+            apply_res(-res_swapped)
+
+    played = args.games * (2 if args.swap_sides else 1)
+    print(f"bot1 vs bot2: W={w} D={d} L={l} (games={played})")
 
 
 if __name__ == "__main__":

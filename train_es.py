@@ -54,12 +54,17 @@ def keys_for_training() -> List[str]:
         "move_prod",
         "move_enemy_bonus",
         "move_neutral_bonus",
+        "neutral_focus_bonus",
         "move_dist",
         "move_need",
         "move_dst_units",
         "move_src_units",
         "reserve_base",
         "reserve_prod",
+        "reserve_floor_base",
+        "reserve_floor_prod",
+        "frontline_reserve_base",
+        "frontline_reserve_prod",
         "inc_bias",
         "inc_prod",
         "inc_dist_to_enemy",
@@ -80,6 +85,29 @@ def weights_from_vector(base: Dict[str, float], keys: List[str], x: List[float])
     for k, v in zip(keys, x):
         out[k] = float(v)
     return out
+
+
+def _apply_sign_constraints_inplace(keys: List[str], x: List[float]) -> None:
+    """Apply simple sign constraints to a sampled vector.
+
+    These guardrails prevent the optimizer from learning degenerate solutions that
+    exploit the policy math (e.g., negative reserves causing over-sending).
+    """
+
+    for i, k in enumerate(keys):
+        if k in (
+            "reserve_base",
+            "reserve_prod",
+            "reserve_floor_base",
+            "reserve_floor_prod",
+            "frontline_reserve_base",
+            "frontline_reserve_prod",
+        ):
+            x[i] = max(0.0, x[i])
+        elif k in ("inc_spare_units", "inc_dist_to_enemy"):
+            x[i] = max(0.0, x[i])
+        elif k in ("move_need", "move_dst_units"):
+            x[i] = min(0.0, x[i])
 
 
 @dataclass
@@ -314,6 +342,7 @@ def cem_optimize(
     external_seeds: int,
     external_timeout_ms: int,
     external_weight: float,
+    external_topk: int,
     max_seconds: Optional[float],
     jobs: int,
 ) -> None:
@@ -337,8 +366,11 @@ def cem_optimize(
     if jobs <= 0:
         jobs = os.cpu_count() or 1
 
-    if external_bots and external_weight != 0.0 and jobs > 1:
-        raise ValueError("external_weight with --jobs>1 is not supported (too slow/heavy); set --jobs 1")
+    if external_bots and external_weight != 0.0 and jobs > 1 and int(external_topk) <= 0:
+        raise ValueError(
+            "external_weight with --jobs>1 is not supported unless --external-topk is set (>0). "
+            "External eval is serial; use a small top-k to keep it reasonable."
+        )
 
     try:
         for it in range(1, iters + 1):
@@ -380,6 +412,7 @@ def cem_optimize(
             ws: List[Dict[str, float]] = []
             for _ in range(pop):
                 x = [m + sigma * rng.gauss(0.0, 1.0) for m in mean]
+                _apply_sign_constraints_inplace(keys, x)
                 xs.append(x)
                 ws.append(weights_from_vector(base, keys, x))
 
@@ -397,20 +430,31 @@ def cem_optimize(
                     chunksize = max(1, pop // (jobs * 4))
                     f_pools = list(ex.map(_pool_fitness_worker, ws, chunksize=chunksize))
 
-            # Optionally blend in external fitness (serial; very slow)
+            # Optionally blend in external fitness (serial; can be very slow)
             population: List[Tuple[float, List[float]]] = []
             if external_bots and external_weight != 0.0 and external_seeds > 0:
                 ext_seeds = [seed0 + it * 3000 + j for j in range(external_seeds)]
-                for w, x, f_pool in zip(ws, xs, f_pools):
+
+                # To keep training practical, you can limit external eval to only the top-K
+                # candidates by pool fitness (common two-stage evaluation trick).
+                k = int(external_topk)
+                if k <= 0:
+                    k = len(ws)
+                k = max(1, min(len(ws), k))
+
+                top_idx = sorted(range(len(ws)), key=lambda idx: f_pools[idx], reverse=True)[:k]
+                f_final = list(f_pools)
+                for idx in top_idx:
                     f_ext = eval_external_vs_bots(
-                        w,
+                        ws[idx],
                         param_bot_path=Path("param_bot.py").resolve(),
                         opponent_bots=external_bots,
                         seeds=ext_seeds,
                         turn_timeout_ms=external_timeout_ms,
                     )
-                    f = (1.0 - external_weight) * f_pool + external_weight * f_ext
-                    population.append((f, x))
+                    f_final[idx] = (1.0 - external_weight) * f_pools[idx] + external_weight * f_ext
+
+                population = [(f_final[i], xs[i]) for i in range(len(xs))]
             else:
                 population = list(zip(f_pools, xs))
 
@@ -427,7 +471,9 @@ def cem_optimize(
             top_f, top_x = population[0]
             if top_f > best_f:
                 best_f = top_f
-                best_w = weights_from_vector(base, keys, top_x)
+                best_x = list(top_x)
+                _apply_sign_constraints_inplace(keys, best_x)
+                best_w = weights_from_vector(base, keys, best_x)
 
                 archive.append(dict(best_w))
                 archive = _dedup_weight_dicts(archive)
@@ -507,6 +553,12 @@ def main() -> None:
         default=0.0,
         help="Blend external fitness into selection: 0=report only, 1=only external",
     )
+    ap.add_argument(
+        "--external-topk",
+        type=int,
+        default=0,
+        help="If external_weight>0, evaluate external fitness only for top-K candidates by pool fitness (0=all)",
+    )
 
     ap.add_argument("--jobs", type=int, default=0, help="Parallel worker processes (0=auto)")
 
@@ -540,6 +592,7 @@ def main() -> None:
         external_seeds=args.external_seeds,
         external_timeout_ms=args.external_timeout_ms,
         external_weight=float(args.external_weight),
+        external_topk=int(args.external_topk),
         max_seconds=args.max_seconds,
         jobs=args.jobs,
     )
